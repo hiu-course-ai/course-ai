@@ -18,6 +18,8 @@ import {
   X,
   GraduationCap,
   Sliders,
+  Sparkles,
+  AlertCircle,
 } from 'lucide-react'
 
 type Course = {
@@ -25,8 +27,8 @@ type Course = {
   name: string
   teacher: string
   laboratory?: string
-  courseType: string    // 授業形態 (例: 講義, 演習)
-  category?: string      // 科目区分 (例: 教養, 専門)
+  courseType: string      // 授業形態 (例: 講義, 演習)
+  category?: string       // 科目区分 (例: 教養, 専門)
   category_type: string   // 履修区分 (例: 必修, 選択)
   credits: number
   year: number
@@ -36,7 +38,7 @@ type Course = {
   textbook: boolean
   syllabusUrl: string
   reason: string
-  similarity?: number // ベクトル類似度 (デバッグ用)
+  similarity?: number     // ベクトル類似度 (デバッグ用)
 }
 
 type Message = {
@@ -44,6 +46,13 @@ type Message = {
   role: 'user' | 'assistant'
   content: string
   courses?: Course[]
+}
+
+type UsageInfo = {
+  used: number
+  limit: number
+  remaining: number | null
+  bypassLimit: boolean
 }
 
 // 授業情報カード
@@ -194,6 +203,10 @@ export function ChatInterface() {
   const [loading, setLoading] = useState(false)
   const [reasonCourse, setReasonCourse] = useState<Course | null>(null)
 
+  // API 利用状況ステート
+  const [usage, setUsage] = useState<UsageInfo | null>(null)
+  const [usageLoading, setUsageLoading] = useState(true)
+
   // デバッグ用: API 取得モードの切り替えステート ('direct' | 'recommend')
   const [fetchMode, setFetchMode] = useState<'direct' | 'recommend'>('recommend')
 
@@ -209,9 +222,45 @@ export function ChatInterface() {
   const nextId = useRef(2)
   const bottomRef = useRef<HTMLDivElement>(null)
 
+  // 初期表示時に現在の利用状況を取得
+  useEffect(() => {
+    let isMounted = true
+
+    const fetchUsage = async () => {
+      try {
+        const res = await fetch('/api/usage', { cache: 'no-store' })
+        if (!res.ok) return
+        const data = await res.json()
+        if (isMounted && data.usage) {
+          setUsage(data.usage)
+        }
+      } catch (err) {
+        console.error('Failed to fetch usage:', err)
+      } finally {
+        if (isMounted) {
+          setUsageLoading(false)
+        }
+      }
+    }
+
+    fetchUsage()
+
+    return () => {
+      isMounted = false
+    }
+  }, [])
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, loading])
+
+  // 通常検索モードかつ bypassLimit が false で残り回数が 0 の場合に送信を制限
+  const isLimitReached =
+    fetchMode === 'recommend' &&
+    usage !== null &&
+    !usage.bypassLimit &&
+    usage.remaining !== null &&
+    usage.remaining <= 0
 
   const departments: Record<string, string[]> = {
     経営情報学部: ['先端経営学科', 'システム情報学科'],
@@ -222,7 +271,7 @@ export function ChatInterface() {
     event.preventDefault()
 
     const text = input.trim()
-    if (!text || loading) return
+    if (!text || loading || isLimitReached) return
 
     const userMessage: Message = {
       id: nextId.current++,
@@ -253,8 +302,17 @@ export function ChatInterface() {
           body: JSON.stringify({ queryText: text }),
         })
 
-        if (!res.ok) throw new Error('ベクトル検索に失敗しました')
         const data = await res.json()
+
+        // 正常時・429エラー時いずれの場合も最新の利用状況があれば即時反映
+        if (data.usage) {
+          setUsage(data.usage)
+        }
+
+        if (!res.ok) {
+          throw new Error(data.error || 'ベクトル検索に失敗しました')
+        }
+
         fetchedCourses = data.courses || []
         contentText = `「${text}」との関連度が高い上位 ${fetchedCourses.length} 件の科目を検索・抽出しました。`
       }
@@ -495,6 +553,35 @@ export function ChatInterface() {
 
       {/* メッセージ入力欄 */}
       <footer className="border-t border-gray-200 bg-white px-4 py-4 sm:px-6">
+        {/* 本日の残り利用回数ステータス */}
+        <div className="mx-auto mb-2.5 flex max-w-3xl items-center justify-between text-xs">
+          {usageLoading ? (
+            <span className="text-gray-400">利用状況を確認中...</span>
+          ) : usage ? (
+            usage.bypassLimit ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 px-2.5 py-1 font-medium text-indigo-700">
+                <Sparkles size={13} />
+                本日の残り相談回数：無制限
+              </span>
+            ) : isLimitReached ? (
+              <span className="inline-flex items-center gap-1.5 rounded-md bg-red-50 px-2.5 py-1 font-medium text-red-600">
+                <AlertCircle size={14} />
+                本日の利用上限（{usage.limit}回）に達しました。毎日 0:00（日本時間）にリセットされます。
+              </span>
+            ) : (
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ${
+                  (usage.remaining ?? 0) <= 2
+                    ? 'bg-amber-50 text-amber-700'
+                    : 'bg-gray-100 text-gray-600'
+                }`}
+              >
+                本日の残り相談回数：あと {usage.remaining} / {usage.limit} 回
+              </span>
+            )
+          ) : null}
+        </div>
+
         <form
           onSubmit={handleSubmit}
           className="mx-auto flex max-w-3xl items-end gap-3"
@@ -503,15 +590,19 @@ export function ChatInterface() {
             value={input}
             onChange={(event) => setInput(event.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="例：プログラミングを学びたい / 心理学について知りたい"
+            placeholder={
+              isLimitReached
+                ? '本日の利用上限に達しました（毎日 0:00 にリセットされます）'
+                : '例：プログラミングを学びたい / 心理学について知りたい'
+            }
             rows={1}
-            disabled={loading}
-            className="max-h-36 min-h-12 flex-1 resize-y rounded-xl border border-gray-300 px-4 py-3 text-sm text-gray-800 outline-none transition placeholder:text-gray-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:bg-gray-100"
+            disabled={loading || isLimitReached}
+            className="max-h-36 min-h-12 flex-1 resize-y rounded-xl border border-gray-300 px-4 py-3 text-sm text-gray-800 outline-none transition placeholder:text-gray-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-400"
           />
 
           <button
             type="submit"
-            disabled={!input.trim() || loading}
+            disabled={!input.trim() || loading || isLimitReached}
             aria-label="メッセージを送信"
             className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300"
           >
