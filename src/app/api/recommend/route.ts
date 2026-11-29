@@ -18,7 +18,7 @@ function getJstDateString(date: Date): string {
   }).format(date)
 }
 
-// 環境変数から1日の利用上限を取得（大文字・小文字どちらの定義にも対応）
+// 環境変数から1日の利用上限を取得
 function getDailyRequestLimit(): number {
   const raw = process.env.DAILY_REQUEST_LIMIT ?? process.env.daily_request_limit ?? '10'
   const parsed = parseInt(raw, 10)
@@ -40,35 +40,52 @@ function parseEvaluation(evalText: string | null): { name: string; percentage: n
   }))
 }
 
-function formatReasonGenError(err: any): string {
+// 理由生成エラー時のHTTPステータスとチャットバブル表示用メッセージを生成
+function parseReasonGenError(err: any): { status: number; message: string } {
   const rawMessage = typeof err?.message === 'string' ? err.message : String(err || '不明なエラー')
-  let parsedMessage = rawMessage
-  let parsedStatus: number | string | undefined = err?.status || err?.code
+  let parsedStatus: number | undefined =
+    typeof err?.status === 'number'
+      ? err.status
+      : typeof err?.code === 'number'
+        ? err.code
+        : undefined
 
-  // SDKのエラーメッセージ文字列内にJSONが含まれている場合はパースして詳細を取得
   try {
     const jsonMatch = rawMessage.match(/\{[\s\S]*\}/)
     if (jsonMatch) {
       const parsed = JSON.parse(jsonMatch[0])
-      if (parsed?.error) {
-        parsedMessage = parsed.error.message || parsedMessage
-        parsedStatus = parsed.error.code || parsedStatus
+      if (parsed?.error?.code && typeof parsed.error.code === 'number') {
+        parsedStatus = parsed.error.code
       }
     }
   } catch {
-    // JSONパース失敗時は rawMessage をそのまま使用
+    // JSONパース失敗時は rawMessage 文字列のみで判定
   }
 
   if (parsedStatus === 503 || rawMessage.includes('503') || rawMessage.includes('UNAVAILABLE')) {
-    return `【推薦理由の生成失敗 (503)】現在AIモデルへのアクセスが集中しており一時的に利用できないため、理由を生成できませんでした。しばらく時間を置いてから再度お試しください。（詳細: ${parsedMessage}）`
+    return {
+      status: 503,
+      message:
+        '現在AIモデルへのアクセスが集中しており一時的に利用できません。しばらく時間を置いてから再度お試しください。（利用回数は消費されていません）',
+    }
   }
 
   if (parsedStatus === 429 || rawMessage.includes('429') || rawMessage.includes('RESOURCE_EXHAUSTED')) {
-    return `【推薦理由の生成失敗 (429)】APIのリクエスト上限に達したため、理由を生成できませんでした。時間をおいて再度お試しください。（詳細: ${parsedMessage}）`
+    return {
+      status: 429,
+      message:
+        'AI APIのリクエスト上限に達したため回答を生成できませんでした。時間をおいて再度お試しください。（利用回数は消費されていません）',
+    }
   }
 
-  const statusLabel = parsedStatus ? ` (${parsedStatus})` : ''
-  return `【推薦理由の生成失敗${statusLabel}】AIによる推薦理由の生成中にエラーが発生しました。（詳細: ${parsedMessage}）`
+  const validStatus =
+    parsedStatus && parsedStatus >= 400 && parsedStatus < 600 ? parsedStatus : 500
+
+  return {
+    status: validStatus,
+    message:
+      'AIによる推薦理由の生成中にエラーが発生しました。時間をおいて再度お試しください。（利用回数は消費されていません）',
+  }
 }
 
 export async function POST(request: Request) {
@@ -105,7 +122,6 @@ export async function POST(request: Request) {
       [user.id],
     )
 
-    // 万が一トリガー同期前のレコードが未作成だった場合の安全策
     if (userResult.rows.length === 0) {
       userResult = await pool.query(
         `INSERT INTO public.users (id, email, name, daily_request_count, bypass_limit, created_at, updated_at)
@@ -128,7 +144,6 @@ export async function POST(request: Request) {
       ? getJstDateString(new Date(userRow.last_request_date))
       : null
 
-    // JST の日付が変わっていれば本日の利用回数を 0 にリセット扱い
     const currentUsed =
       lastRequestJst === todayJst ? Number(userRow.daily_request_count ?? 0) : 0
 
@@ -175,7 +190,7 @@ export async function POST(request: Request) {
       throw new Error('Embedding のベクトル抽出に失敗しました。')
     }
 
-    // 2. pgvector コサイン類似度検索 (DBに存在するカラムのみSELECT)
+    // 2. pgvector コサイン類似度検索
     const vectorString = JSON.stringify(embedding)
     const limit = 5
 
@@ -234,9 +249,6 @@ ${JSON.stringify(courseSummaries, null, 2)}
 `
 
     const reasonsMap: Record<string, string> = {}
-    let fallbackReason =
-      'あなたの相談文のテーマや意図とシラバス内容の関連度が高いため、おすすめ科目として算出されました。'
-    let isReasonGenSuccess = false
 
     try {
       const reasonResponse = await ai.models.generateContent({
@@ -259,31 +271,43 @@ ${JSON.stringify(courseSummaries, null, 2)}
       })
 
       const reasonJsonText = reasonResponse.text
-      if (reasonJsonText) {
-        const parsedArray = JSON.parse(reasonJsonText) as { id: string; reason: string }[]
-        parsedArray.forEach((item) => {
-          reasonsMap[item.id] = item.reason
-        })
-        isReasonGenSuccess = true
+      if (!reasonJsonText) {
+        throw new Error('推薦理由のレスポンスが空でした。')
       }
+
+      const parsedArray = JSON.parse(reasonJsonText) as { id: string; reason: string }[]
+      parsedArray.forEach((item) => {
+        reasonsMap[item.id] = item.reason
+      })
     } catch (genErr: any) {
       console.error('Failed to generate recommendation reasons:', genErr)
-      fallbackReason = formatReasonGenError(genErr)
-    }
+      const { status, message } = parseReasonGenError(genErr)
 
-    // 4. 推薦理由の生成に成功した場合のみ利用回数を +1 更新
-    let finalUsed = currentUsed
-    if (isReasonGenSuccess) {
-      finalUsed = currentUsed + 1
-      await pool.query(
-        `UPDATE public.users
-         SET daily_request_count = $1,
-             last_request_date = $2,
-             updated_at = NOW()
-         WHERE id = $3`,
-        [finalUsed, now.toISOString(), user.id],
+      // エラー時は科目一覧を返さず、エラーステータス・メッセージ・未消費のusageのみ返却
+      return NextResponse.json(
+        {
+          error: message,
+          usage: {
+            used: currentUsed,
+            limit: dailyLimit,
+            remaining: bypassLimit ? null : Math.max(0, dailyLimit - currentUsed),
+            bypassLimit,
+          },
+        },
+        { status },
       )
     }
+
+    // 4. 正常完了時のみ利用回数を +1 更新
+    const finalUsed = currentUsed + 1
+    await pool.query(
+      `UPDATE public.users
+       SET daily_request_count = $1,
+           last_request_date = $2,
+           updated_at = NOW()
+       WHERE id = $3`,
+      [finalUsed, now.toISOString(), user.id],
+    )
 
     const usage = {
       used: finalUsed,
@@ -314,7 +338,9 @@ ${JSON.stringify(courseSummaries, null, 2)}
         evaluation: parseEvaluation(row.evaluation),
         textbook: Boolean(row.has_textbook),
         syllabusUrl: row.url,
-        reason: reasonsMap[courseId] || fallbackReason,
+        reason:
+          reasonsMap[courseId] ||
+          'あなたの相談文のテーマや意図とシラバス内容の関連度が高いため、おすすめ科目として算出されました。',
         similarity: typeof row.similarity === 'number' ? row.similarity : parseFloat(row.similarity),
       }
     })
