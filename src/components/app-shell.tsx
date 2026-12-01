@@ -9,6 +9,8 @@ import {
   BookCheck,
   LogOut,
   LoaderCircle,
+  Eye,
+  EyeOff,
 } from 'lucide-react'
 
 import { Header } from '@/components/Header'
@@ -68,6 +70,7 @@ export function AppShell({
   const [user, setUser] = useState<ShellUser>(null)
   const [isUserLoading, setIsUserLoading] = useState(true)
   const [isLoggingOut, setIsLoggingOut] = useState(false)
+  const [isUserInfoVisible, setIsUserInfoVisible] = useState(false)
 
   const isLoginPage = pathname?.startsWith('/login') ?? false
 
@@ -123,6 +126,10 @@ export function AppShell({
     }
   }
 
+  const toggleUserInfo = () => {
+    setIsUserInfoVisible((prev) => !prev)
+  }
+
   // ログイン画面ではヘッダー・サイドバー・下部ナビを非表示にして全画面表示
   if (isLoginPage) {
     return <div className="min-h-svh bg-background">{children}</div>
@@ -137,6 +144,8 @@ export function AppShell({
       <Sidebar
         user={user}
         isUserLoading={isUserLoading}
+        isUserInfoVisible={isUserInfoVisible}
+        onToggleUserInfo={toggleUserInfo}
         onLogout={handleLogout}
         isLoggingOut={isLoggingOut}
       />
@@ -146,31 +155,55 @@ export function AppShell({
         <main className="mx-auto w-full max-w-6xl px-4 pb-28 pt-6 md:px-8 md:pb-10 md:pt-8">
           {/* スマートフォン用ユーザー情報・ログアウトバー */}
           {!isUserLoading && user && (
-            <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5 md:hidden">
-              <div className="min-w-0">
+            <div className="mb-4 flex items-center justify-between gap-2 rounded-xl border border-border bg-card px-3.5 py-2.5 md:hidden">
+              <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-medium text-foreground">
-                  {user.name}
+                  {isUserInfoVisible ? user.name : '***'}
                 </p>
-                {user.email && (
+                {(user.email || !isUserInfoVisible) && (
                   <p className="truncate text-xs text-muted-foreground">
-                    {user.email}
+                    {isUserInfoVisible ? user.email : '***'}
                   </p>
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={handleLogout}
-                disabled={isLoggingOut}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {isLoggingOut ? (
-                  <LoaderCircle className="size-3.5 animate-spin" />
-                ) : (
-                  <LogOut className="size-3.5" />
-                )}
-                <span>ログアウト</span>
-              </button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={toggleUserInfo}
+                  aria-label={
+                    isUserInfoVisible
+                      ? 'アカウント情報を非表示'
+                      : 'アカウント情報を表示'
+                  }
+                  title={
+                    isUserInfoVisible
+                      ? 'アカウント情報を非表示'
+                      : 'アカウント情報を表示'
+                  }
+                  className="inline-flex size-8 items-center justify-center rounded-lg border border-border text-muted-foreground transition hover:bg-accent hover:text-foreground"
+                >
+                  {isUserInfoVisible ? (
+                    <EyeOff className="size-4" />
+                  ) : (
+                    <Eye className="size-4" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  disabled={isLoggingOut}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {isLoggingOut ? (
+                    <LoaderCircle className="size-3.5 animate-spin" />
+                  ) : (
+                    <LogOut className="size-3.5" />
+                  )}
+                  <span>ログアウト</span>
+                </button>
+              </div>
             </div>
           )}
 

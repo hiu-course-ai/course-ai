@@ -11,6 +11,8 @@ import {
   ExternalLink,
   LogOut,
   LoaderCircle,
+  Eye,
+  EyeOff,
 } from 'lucide-react'
 
 // フォームのURLを変更するときは、ここのURLを差し替えてください
@@ -25,6 +27,8 @@ export type ShellUser = {
 type SidebarProps = {
   user?: ShellUser
   isUserLoading?: boolean
+  isUserInfoVisible?: boolean
+  onToggleUserInfo?: () => void
   onLogout?: () => void
   isLoggingOut?: boolean
 }
@@ -51,6 +55,8 @@ function isActive(pathname: string, href: string) {
 export function Sidebar({
   user = null,
   isUserLoading = false,
+  isUserInfoVisible = false,
+  onToggleUserInfo,
   onLogout,
   isLoggingOut = false,
 }: SidebarProps) {
@@ -111,17 +117,45 @@ export function Sidebar({
           </div>
         ) : user ? (
           <>
-            <p className="truncate text-sm font-medium text-foreground">
-              {user.name}
-            </p>
-            {user.email && (
-              <p
-                title={user.email}
-                className="mt-0.5 truncate text-xs text-muted-foreground"
-              >
-                {user.email}
-              </p>
-            )}
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-medium text-foreground">
+                  {isUserInfoVisible ? user.name : '***'}
+                </p>
+                {(user.email || !isUserInfoVisible) && (
+                  <p
+                    title={isUserInfoVisible ? user.email : undefined}
+                    className="mt-0.5 truncate text-xs text-muted-foreground"
+                  >
+                    {isUserInfoVisible ? user.email : '***'}
+                  </p>
+                )}
+              </div>
+
+              {onToggleUserInfo && (
+                <button
+                  type="button"
+                  onClick={onToggleUserInfo}
+                  aria-label={
+                    isUserInfoVisible
+                      ? 'アカウント情報を非表示'
+                      : 'アカウント情報を表示'
+                  }
+                  title={
+                    isUserInfoVisible
+                      ? 'アカウント情報を非表示'
+                      : 'アカウント情報を表示'
+                  }
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition hover:bg-accent hover:text-foreground"
+                >
+                  {isUserInfoVisible ? (
+                    <EyeOff className="size-4" />
+                  ) : (
+                    <Eye className="size-4" />
+                  )}
+                </button>
+              )}
+            </div>
 
             <button
               type="button"
