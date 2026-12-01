@@ -7,8 +7,6 @@ import {
   Home,
   Sparkles,
   BookCheck,
-  CalendarDays,
-  Settings,
 } from 'lucide-react'
 
 import { Header } from '@/components/Header'
@@ -29,17 +27,7 @@ const NAV = [
     href: '/courses',
     label: '履修済み科目',
     icon: BookCheck,
-  },
-  {
-    href: '/timetable',
-    label: '時間割',
-    icon: CalendarDays,
-  },
-  {
-    href: '/settings',
-    label: '設定',
-    icon: Settings,
-  },
+  }
 ]
 
 function isActive(pathname: string, href: string) {
