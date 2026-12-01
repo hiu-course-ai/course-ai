@@ -1,9 +1,7 @@
-
 'use client'
 
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
-
 import {
   Home,
   MessageCircle,
@@ -11,11 +9,25 @@ import {
   GraduationCap,
   ClipboardList,
   ExternalLink,
+  LogOut,
+  LoaderCircle,
 } from 'lucide-react'
 
 // フォームのURLを変更するときは、ここのURLを差し替えてください
 // 【URL差し替え箇所】用意したフォームのURLに変更
 const FORM_URL = 'https://forms.gle/1G6BxejA9pxmHkvo9'
+
+export type ShellUser = {
+  name: string
+  email: string
+} | null
+
+type SidebarProps = {
+  user?: ShellUser
+  isUserLoading?: boolean
+  onLogout?: () => void
+  isLoggingOut?: boolean
+}
 
 const NAV = [
   { href: '/', label: 'ホーム', icon: Home },
@@ -36,7 +48,12 @@ function isActive(pathname: string, href: string) {
   return pathname.startsWith(href)
 }
 
-export function Sidebar() {
+export function Sidebar({
+  user = null,
+  isUserLoading = false,
+  onLogout,
+  isLoggingOut = false,
+}: SidebarProps) {
   const pathname = usePathname()
 
   return (
@@ -73,7 +90,6 @@ export function Sidebar() {
           )
         })}
 
-        
         <a
           href={FORM_URL}
           target="_blank"
@@ -86,12 +102,44 @@ export function Sidebar() {
         </a>
       </nav>
 
-      {/* ユーザー情報 */}
+      {/* ユーザー情報・ログアウト */}
       <div className="mt-4 rounded-xl border border-border bg-card p-3">
-        <p className="text-sm font-medium text-foreground">山田 太郎</p>
-        <p className="mt-1 text-xs text-muted-foreground">
-          情報学部 2年
-        </p>
+        {isUserLoading ? (
+          <div className="space-y-2 py-1">
+            <div className="h-4 w-24 animate-pulse rounded bg-muted" />
+            <div className="h-3 w-36 animate-pulse rounded bg-muted" />
+          </div>
+        ) : user ? (
+          <>
+            <p className="truncate text-sm font-medium text-foreground">
+              {user.name}
+            </p>
+            {user.email && (
+              <p
+                title={user.email}
+                className="mt-0.5 truncate text-xs text-muted-foreground"
+              >
+                {user.email}
+              </p>
+            )}
+
+            <button
+              type="button"
+              onClick={onLogout}
+              disabled={isLoggingOut}
+              className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg border border-border px-3 py-2 text-xs font-medium text-muted-foreground transition hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isLoggingOut ? (
+                <LoaderCircle className="size-3.5 animate-spin" />
+              ) : (
+                <LogOut className="size-3.5" />
+              )}
+              <span>{isLoggingOut ? 'ログアウト中...' : 'ログアウト'}</span>
+            </button>
+          </>
+        ) : (
+          <p className="text-xs text-muted-foreground">未ログイン</p>
+        )}
       </div>
     </aside>
   )
