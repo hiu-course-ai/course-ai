@@ -11,11 +11,15 @@ import {
   LoaderCircle,
   Eye,
   EyeOff,
+  ClipboardList,
 } from 'lucide-react'
 
 import { Header } from '@/components/Header'
 import { Sidebar, type ShellUser } from '@/components/Sidebar'
 import { createClient } from '@/utils/supabase/client'
+
+// フォームのURLを変更するときは、Sidebar.tsx とあわせて差し替えてください
+const FORM_URL = 'https://forms.gle/1G6BxejA9pxmHkvo9'
 
 const NAV = [
   {
@@ -232,6 +236,16 @@ export function AppShell({
               </Link>
             )
           })}
+
+          <a
+            href={FORM_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="flex flex-1 flex-col items-center gap-1 py-2.5 text-[11px] font-medium text-muted-foreground transition hover:text-foreground"
+          >
+            <ClipboardList className="size-5" />
+            <span>バグ報告</span>
+          </a>
         </div>
       </nav>
     </div>
