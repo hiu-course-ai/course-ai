@@ -40,6 +40,42 @@ function parseEvaluation(evalText: string | null): { name: string; percentage: n
   }))
 }
 
+// user_courses テーブルから合格済み(PASSED)・履修中(IN_PROGRESS)の科目名を取得
+async function fetchUserCourseHistory(userId: string): Promise<{
+  passedTitles: string[]
+  inProgressTitles: string[]
+  excludedTitles: string[]
+}> {
+  const sql = `
+    SELECT name, status::text AS status
+    FROM public.user_courses
+    WHERE user_id = $1
+      AND status::text IN ('PASSED', 'IN_PROGRESS')
+      AND name IS NOT NULL
+  `
+  const { rows } = await pool.query(sql, [userId])
+
+  const passedSet = new Set<string>()
+  const inProgressSet = new Set<string>()
+
+  for (const row of rows) {
+    const courseName = typeof row.name === 'string' ? row.name.trim() : ''
+    if (!courseName) continue
+
+    if (row.status === 'PASSED') {
+      passedSet.add(courseName)
+    } else if (row.status === 'IN_PROGRESS') {
+      inProgressSet.add(courseName)
+    }
+  }
+
+  const passedTitles = Array.from(passedSet)
+  const inProgressTitles = Array.from(inProgressSet)
+  const excludedTitles = Array.from(new Set([...passedTitles, ...inProgressTitles]))
+
+  return { passedTitles, inProgressTitles, excludedTitles }
+}
+
 // 理由生成エラー時のHTTPステータスとチャットバブル表示用メッセージを生成
 function parseReasonGenError(err: any): { status: number; message: string } {
   const rawMessage = typeof err?.message === 'string' ? err.message : String(err || '不明なエラー')
@@ -104,7 +140,7 @@ export async function POST(request: Request) {
       )
     }
 
-    const { queryText } = await request.json()
+    const { queryText, faculty, department } = await request.json()
 
     if (!queryText || typeof queryText !== 'string') {
       return NextResponse.json(
@@ -112,6 +148,23 @@ export async function POST(request: Request) {
         { status: 400 },
       )
     }
+
+    // 選択された学部・学科文字列の正規化
+    const rawFaculty = typeof faculty === 'string' ? faculty.trim() : ''
+    const rawDepartment = typeof department === 'string' ? department.trim() : ''
+
+    // 結合済み学科名（例: "経営情報学部システム情報学科" または学部のみ選択時は "経営情報学部"）
+    const fullDepartment = rawDepartment
+      ? rawFaculty && !rawDepartment.startsWith(rawFaculty)
+        ? `${rawFaculty}${rawDepartment}`
+        : rawDepartment
+      : rawFaculty
+
+    // 学科名単体（例: "システム情報学科"）※DB側に学科名のみで格納されている場合のフォールバック照合用
+    const shortDepartment =
+      rawDepartment && rawFaculty && rawDepartment.startsWith(rawFaculty)
+        ? rawDepartment.slice(rawFaculty.length).trim()
+        : rawDepartment
 
     // 0-2. ユーザーの利用状況・bypass_limit の取得
     const dailyLimit = getDailyRequestLimit()
@@ -173,14 +226,17 @@ export async function POST(request: Request) {
 
     const ai = new GoogleGenAI({ apiKey })
 
-    // 1. 入力文を models/gemini-embedding-001 で 768次元ベクトルに変換
-    const embedResponse = await ai.models.embedContent({
-      model: 'models/gemini-embedding-001',
-      contents: queryText,
-      config: {
-        outputDimensionality: 768,
-      },
-    })
+    // 1. 入力文のベクトル化と、user_courses からの履修履歴取得を並列実行
+    const [embedResponse, courseHistory] = await Promise.all([
+      ai.models.embedContent({
+        model: 'models/gemini-embedding-001',
+        contents: queryText,
+        config: {
+          outputDimensionality: 768,
+        },
+      }),
+      fetchUserCourseHistory(user.id),
+    ])
 
     const resAny = embedResponse as any
     const embedding: number[] | undefined =
@@ -191,32 +247,79 @@ export async function POST(request: Request) {
     }
 
     // 2. pgvector コサイン類似度検索
+    // - 選択された学部・学科のみ抽出（空白除去のうえ、結合名・学科単体名の両形式に対応）
+    // - user_courses で PASSED / IN_PROGRESS の科目名と一致する科目を除外
+    // - 同一科目名は academic_year 最新 -> curriculum_year 最新 -> 類似度が高い順で1件に集約
     const vectorString = JSON.stringify(embedding)
     const limit = 5
 
     const sql = `
-      SELECT
-        id,
-        course_id,
-        title,
-        instructor,
-        course_type,
-        category_type,
-        credits,
-        year_level,
-        academic_year,
-        semester,
-        evaluation,
-        has_textbook,
-        url,
-        summary,
-        1 - (embedding <=> $1::vector) AS similarity
-      FROM public.syllabus_documents
-      ORDER BY embedding <=> $1::vector ASC
+      WITH normalized_filter AS (
+        SELECT
+          regexp_replace(COALESCE($3, ''), '[\s ]+', '', 'g') AS full_val,
+          regexp_replace(COALESCE($4, ''), '[\s ]+', '', 'g') AS short_val
+      ),
+      latest_per_title AS (
+        SELECT DISTINCT ON (trim(s.title))
+          s.id,
+          s.course_id,
+          s.title,
+          s.instructor,
+          s.course_type,
+          s.category_type,
+          s.credits,
+          s.year_level,
+          s.academic_year,
+          s.curriculum_year,
+          s.department,
+          s.semester,
+          s.evaluation,
+          s.has_textbook,
+          s.prerequisites,
+          s.url,
+          s.summary,
+          1 - (s.embedding <=> $1::vector) AS similarity
+        FROM public.syllabus_documents s
+        CROSS JOIN normalized_filter nf
+        WHERE
+          -- 1. 学部・学科フィルタ
+          (
+            nf.full_val = ''
+            OR regexp_replace(COALESCE(s.department, ''), '[\s ]+', '', 'g') = nf.full_val
+            OR (
+              nf.short_val <> ''
+              AND regexp_replace(COALESCE(s.department, ''), '[\s ]+', '', 'g') = nf.short_val
+            )
+            OR (
+              nf.full_val NOT LIKE '%学科'
+              AND regexp_replace(COALESCE(s.department, ''), '[\s ]+', '', 'g') LIKE nf.full_val || '%'
+            )
+          )
+          -- 2. 履修済み(PASSED)・履修中(IN_PROGRESS)科目名の除外
+          AND NOT (
+            trim(s.title) = ANY(
+              SELECT trim(t) FROM unnest($5::text[]) AS t
+            )
+          )
+        ORDER BY
+          trim(s.title),
+          s.academic_year DESC,
+          s.curriculum_year DESC,
+          s.embedding <=> $1::vector ASC
+      )
+      SELECT *
+      FROM latest_per_title
+      ORDER BY similarity DESC
       LIMIT $2;
     `
 
-    const { rows } = await pool.query(sql, [vectorString, limit])
+    const { rows } = await pool.query(sql, [
+      vectorString,
+      limit,
+      fullDepartment,
+      shortDepartment,
+      courseHistory.excludedTitles,
+    ])
 
     if (rows.length === 0) {
       return NextResponse.json({
@@ -234,12 +337,31 @@ export async function POST(request: Request) {
     const courseSummaries = rows.map((r) => ({
       id: r.course_id || r.id,
       title: r.title,
+      department: r.department,
+      prerequisites: r.prerequisites || 'なし',
       summary: r.summary || '概要なし',
     }))
 
+    const passedText =
+      courseHistory.passedTitles.length > 0 ? courseHistory.passedTitles.join('、') : 'なし'
+    const inProgressText =
+      courseHistory.inProgressTitles.length > 0
+        ? courseHistory.inProgressTitles.join('、')
+        : 'なし'
+
     const prompt = `
 あなたは大学の履修アドバイザーAIです。
-学生の相談内容と、抽出された科目の概要をもとに、なぜその科目が学生の要望や関心に適しているのか、各科目につき100文字程度で分かりやすく具体的なおすすめ理由を作成してください。
+学生の相談内容、選択中の所属学科、履修履歴、および抽出された科目の概要をもとに、なぜその科目が学生の要望や関心に適しているのか、各科目につき100文字程度で分かりやすく具体的なおすすめ理由を作成してください。
+※候補科目の前提科目（prerequisites）に学生の「合格済み科目」や「履修中科目」が含まれている場合は、その点も踏まえて推薦理由に反映してください。
+
+【対象学部・学科】
+${fullDepartment || '指定なし'}
+
+【合格済み（単位修得済み）科目】
+${passedText}
+
+【現在履修中の科目】
+${inProgressText}
 
 【学生の相談内容】
 ${queryText}
