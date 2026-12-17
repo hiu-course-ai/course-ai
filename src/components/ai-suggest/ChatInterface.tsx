@@ -17,7 +17,6 @@ import {
   ExternalLink,
   X,
   GraduationCap,
-  Sliders,
   Sparkles,
   AlertCircle,
 } from 'lucide-react'
@@ -207,9 +206,6 @@ export function ChatInterface() {
   const [usage, setUsage] = useState<UsageInfo | null>(null)
   const [usageLoading, setUsageLoading] = useState(true)
 
-  // デバッグ用: API 取得モードの切り替えステート ('direct' | 'recommend')
-  const [fetchMode, setFetchMode] = useState<'direct' | 'recommend'>('recommend')
-
   const [messages, setMessages] = useState<Message[]>([
     {
       id: 1,
@@ -254,9 +250,8 @@ export function ChatInterface() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, loading])
 
-  // 通常検索モードかつ bypassLimit が false で残り回数が 0 の場合に送信を制限
+  // bypassLimit が false で残り回数が 0 の場合に送信を制限
   const isLimitReached =
-    fetchMode === 'recommend' &&
     usage !== null &&
     !usage.bypassLimit &&
     usage.remaining !== null &&
@@ -284,38 +279,37 @@ export function ChatInterface() {
     setLoading(true)
 
     try {
-      let fetchedCourses: Course[] = []
-      let contentText = ''
+      const combinedDepartment =
+        faculty && department ? `${faculty}${department}` : ''
 
-      if (fetchMode === 'direct') {
-        // Mode A: DBから全件(5件)直接取得
-        const res = await fetch('/api/courses')
-        if (!res.ok) throw new Error('DB直接取得に失敗しました')
-        const data = await res.json()
-        fetchedCourses = data.courses || []
-        contentText = `[デバッグ: DB直接取得] 登録されている科目（${fetchedCourses.length}件）を表示します。`
-      } else {
-        // Mode B: recommend API 経由での pgvector ベクトル検索取得
-        const res = await fetch('/api/recommend', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ queryText: text }),
-        })
+      const res = await fetch('/api/recommend', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          queryText: text,
+          faculty,
+          department: combinedDepartment,
+        }),
+      })
 
-        const data = await res.json()
+      const data = await res.json()
 
-        // 正常時・429エラー時いずれの場合も最新の利用状況があれば即時反映
-        if (data.usage) {
-          setUsage(data.usage)
-        }
-
-        if (!res.ok) {
-          throw new Error(data.error || 'ベクトル検索に失敗しました')
-        }
-
-        fetchedCourses = data.courses || []
-        contentText = `「${text}」との関連度が高い上位 ${fetchedCourses.length} 件の科目を検索・抽出しました。`
+      // 正常時・429エラー時いずれの場合も最新の利用状況があれば即時反映
+      if (data.usage) {
+        setUsage(data.usage)
       }
+
+      if (!res.ok) {
+        throw new Error(data.error || 'ベクトル検索に失敗しました')
+      }
+
+      const fetchedCourses: Course[] = data.courses || []
+      const scopeLabel = combinedDepartment
+        ? `【${faculty} ${department}】の`
+        : faculty
+          ? `【${faculty}】の`
+          : ''
+      let contentText = `「${text}」との関連度が高い${scopeLabel}上位 ${fetchedCourses.length} 件の科目を検索・抽出しました。`
 
       if (!faculty || !department) {
         contentText += '\n※ より確実な推薦を行うため、上部で学部・学科も選択してください。'
@@ -443,46 +437,6 @@ export function ChatInterface() {
             </select>
           </label>
         </div>
-
-        {/* デバッグ用：取得APIモード切り替えスイッチ */}
-        <div className="mx-auto mt-4 max-w-5xl rounded-lg border border-amber-200 bg-amber-50/70 p-3">
-          <div className="flex items-center gap-2 text-xs font-semibold text-amber-800">
-            <Sliders size={14} />
-            <span>【デバッグ用】データ取得 API 切り替え</span>
-          </div>
-
-          <div className="mt-2 flex flex-wrap gap-4 text-xs">
-            <label className="flex items-center gap-1.5 cursor-pointer text-gray-700">
-              <input
-                type="radio"
-                name="fetchMode"
-                value="recommend"
-                checked={fetchMode === 'recommend'}
-                onChange={() => setFetchMode('recommend')}
-                className="text-blue-600 focus:ring-blue-500"
-              />
-              <span className="font-medium">
-                ベクトル検索 (/api/recommend)
-              </span>
-              <span className="text-gray-500">- 入力テキストをもとに類似度検索</span>
-            </label>
-
-            <label className="flex items-center gap-1.5 cursor-pointer text-gray-700">
-              <input
-                type="radio"
-                name="fetchMode"
-                value="direct"
-                checked={fetchMode === 'direct'}
-                onChange={() => setFetchMode('direct')}
-                className="text-blue-600 focus:ring-blue-500"
-              />
-              <span className="font-medium">
-                DB直接取得 (/api/courses)
-              </span>
-              <span className="text-gray-500">- DBから固定で5件取得</span>
-            </label>
-          </div>
-        </div>
       </header>
 
       {/* チャットメッセージ一覧 */}
@@ -540,9 +494,7 @@ export function ChatInterface() {
 
               <div className="flex items-center gap-2 rounded-2xl rounded-tl-sm border border-gray-200 bg-white px-4 py-3 text-sm text-gray-500">
                 <LoaderCircle size={17} className="animate-spin" />
-                {fetchMode === 'recommend'
-                  ? '入力文をベクトル化して類似科目を検索中...'
-                  : 'データベースから科目を読み込み中...'}
+                入力文をベクトル化して類似科目を検索中...
               </div>
             </div>
           )}
