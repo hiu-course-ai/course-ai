@@ -25,6 +25,14 @@ function getDailyRequestLimit(): number {
   return isNaN(parsed) || parsed <= 0 ? 10 : parsed
 }
 
+// 全角・半角・空白・大文字小文字の揺れを吸収する比較用正規化
+function normalizeCourseTitle(value: string): string {
+  return value
+    .normalize('NFKC') // 全角英数・全角空白・半角カナ・全角括弧・ローマ数字などを統一
+    .replace(/\s+/g, '') // 空白を除去（NFKC後のため全角スペースも対象になる）
+    .toLowerCase() // 大文字・小文字の揺れを統一
+}
+
 function parseEvaluation(evalText: string | null): { name: string; percentage: number }[] {
   if (!evalText) return [{ name: '総合評価', percentage: 100 }]
 
@@ -57,6 +65,7 @@ async function fetchUserCourseHistory(userId: string): Promise<{
 
   const passedSet = new Set<string>()
   const inProgressSet = new Set<string>()
+  const excludedSet = new Set<string>()
 
   for (const row of rows) {
     const courseName = typeof row.name === 'string' ? row.name.trim() : ''
@@ -67,13 +76,18 @@ async function fetchUserCourseHistory(userId: string): Promise<{
     } else if (row.status === 'IN_PROGRESS') {
       inProgressSet.add(courseName)
     }
+
+    const normalized = normalizeCourseTitle(courseName)
+    if (normalized) {
+      excludedSet.add(normalized)
+    }
   }
 
-  const passedTitles = Array.from(passedSet)
-  const inProgressTitles = Array.from(inProgressSet)
-  const excludedTitles = Array.from(new Set([...passedTitles, ...inProgressTitles]))
-
-  return { passedTitles, inProgressTitles, excludedTitles }
+  return {
+    passedTitles: Array.from(passedSet),
+    inProgressTitles: Array.from(inProgressSet),
+    excludedTitles: Array.from(excludedSet),
+  }
 }
 
 // 理由生成エラー時のHTTPステータスとチャットバブル表示用メッセージを生成
@@ -248,19 +262,20 @@ export async function POST(request: Request) {
 
     // 2. pgvector コサイン類似度検索
     // - 選択された学部・学科のみ抽出（空白除去のうえ、結合名・学科単体名の両形式に対応）
-    // - user_courses で PASSED / IN_PROGRESS の科目名と一致する科目を除外
-    // - 同一科目名は academic_year 最新 -> curriculum_year 最新 -> 類似度が高い順で1件に集約
+    // - システム対象外（course_type が "ゼミ"、科目名に "【再】" を含む）を除外
+    // - user_courses で PASSED / IN_PROGRESS の科目名と一致する科目を除外（NFKC・空白除去・小文字化）
+    // - 同一科目名（正規化後）は academic_year 最新 -> curriculum_year 最新 -> 類似度が高い順で1件に集約
     const vectorString = JSON.stringify(embedding)
     const limit = 5
 
     const sql = `
       WITH normalized_filter AS (
         SELECT
-          regexp_replace(COALESCE($3, ''), '[\s ]+', '', 'g') AS full_val,
-          regexp_replace(COALESCE($4, ''), '[\s ]+', '', 'g') AS short_val
+          regexp_replace(COALESCE($3, ''), '[[:space:]]+', '', 'g') AS full_val,
+          regexp_replace(COALESCE($4, ''), '[[:space:]]+', '', 'g') AS short_val
       ),
       latest_per_title AS (
-        SELECT DISTINCT ON (trim(s.title))
+        SELECT DISTINCT ON (norm.dedupe_key)
           s.id,
           s.course_id,
           s.title,
@@ -281,28 +296,72 @@ export async function POST(request: Request) {
           1 - (s.embedding <=> $1::vector) AS similarity
         FROM public.syllabus_documents s
         CROSS JOIN normalized_filter nf
+        CROSS JOIN LATERAL (
+          SELECT
+            normalize(COALESCE(s.title, ''), NFKC) AS nfkc_title,
+            regexp_replace(normalize(COALESCE(s.course_type, ''), NFKC), '[[:space:]]+', '', 'g') AS norm_course_type
+        ) n
+        CROSS JOIN LATERAL (
+          SELECT
+            lower(regexp_replace(n.nfkc_title, '[[:space:]]+', '', 'g')) AS norm_title,
+            n.nfkc_title ~ '(年度以降|年度より|年度から|年度入学|入学生|旧[:：]|旧科目|旧名|新科目|新名|名称|読み?替|相当|変更|なります)' AS is_renamed_title,
+            lower(
+              regexp_replace(
+                regexp_replace(
+                  n.nfkc_title,
+                  '[[:space:]]*([（(][^）)]*(旧[:：]|旧科目|旧名|新科目|新名|変更|名称|読み?替|相当|年度以降|年度より|年度から|年度入学)[^）)]*[）)]|[（(]?[0-9]{4}年度(以降|より|から|入学).*|※.*)$',
+                  ''
+                ),
+                '[[:space:]]+',
+                '',
+                'g'
+              )
+            ) AS norm_base_title
+        ) nt
+        CROSS JOIN LATERAL (
+          SELECT
+            nt.norm_title AS norm_title,
+            n.norm_course_type AS norm_course_type,
+            COALESCE(NULLIF(nt.norm_base_title, ''), nt.norm_title) AS dedupe_key,
+            ARRAY(
+              SELECT DISTINCT val
+              FROM (
+                SELECT nt.norm_title AS val
+                UNION ALL
+                SELECT nt.norm_base_title AS val
+                UNION ALL
+                SELECT lower(regexp_replace(m[1], '[[:space:]]+', '', 'g')) AS val
+                FROM regexp_matches(n.nfkc_title, '[「『]([^「』]+)[」』]', 'g') AS m
+                WHERE nt.is_renamed_title
+                UNION ALL
+                SELECT lower(regexp_replace(m[2], '[[:space:]]+', '', 'g')) AS val
+                FROM regexp_matches(n.nfkc_title, '[（(][^）)]*[旧新](科目名?|名)?[:：][[:space:]]*([^）)「」『』]+)', 'g') AS m
+                WHERE nt.is_renamed_title
+              ) aliases
+              WHERE val IS NOT NULL AND val <> ''
+            ) AS alias_titles
+        ) norm
         WHERE
           -- 1. 学部・学科フィルタ
           (
             nf.full_val = ''
-            OR regexp_replace(COALESCE(s.department, ''), '[\s ]+', '', 'g') = nf.full_val
+            OR regexp_replace(COALESCE(s.department, ''), '[[:space:]]+', '', 'g') = nf.full_val
             OR (
               nf.short_val <> ''
-              AND regexp_replace(COALESCE(s.department, ''), '[\s ]+', '', 'g') = nf.short_val
+              AND regexp_replace(COALESCE(s.department, ''), '[[:space:]]+', '', 'g') = nf.short_val
             )
             OR (
               nf.full_val NOT LIKE '%学科'
-              AND regexp_replace(COALESCE(s.department, ''), '[\s ]+', '', 'g') LIKE nf.full_val || '%'
+              AND regexp_replace(COALESCE(s.department, ''), '[[:space:]]+', '', 'g') LIKE nf.full_val || '%'
             )
           )
-          -- 2. 履修済み(PASSED)・履修中(IN_PROGRESS)科目名の除外
-          AND NOT (
-            trim(s.title) = ANY(
-              SELECT trim(t) FROM unnest($5::text[]) AS t
-            )
-          )
+          -- 2. システム対象外フィルタ（course_type が "ゼミ"、科目名に "【再】" を含むもの）
+          AND norm.norm_course_type <> 'ゼミ'
+          AND norm.norm_title NOT LIKE '%【再】%'
+          -- 3. 履修済み(PASSED)・履修中(IN_PROGRESS)科目名の除外（NFKC・別名配列で完全一致判定）
+          AND NOT (norm.alias_titles && $5::text[])
         ORDER BY
-          trim(s.title),
+          norm.dedupe_key,
           s.academic_year DESC,
           s.curriculum_year DESC,
           s.embedding <=> $1::vector ASC
