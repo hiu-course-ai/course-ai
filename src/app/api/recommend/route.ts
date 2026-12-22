@@ -25,6 +25,14 @@ function getDailyRequestLimit(): number {
   return isNaN(parsed) || parsed <= 0 ? 10 : parsed
 }
 
+// 全角・半角・空白・大文字小文字の揺れを吸収する比較用正規化
+function normalizeCourseTitle(value: string): string {
+  return value
+    .normalize('NFKC') // 全角英数・全角空白・半角カナ・全角括弧・ローマ数字などを統一
+    .replace(/\s+/g, '') // 空白を除去（NFKC後のため全角スペースも対象になる）
+    .toLowerCase() // 大文字・小文字の揺れを統一
+}
+
 function parseEvaluation(evalText: string | null): { name: string; percentage: number }[] {
   if (!evalText) return [{ name: '総合評価', percentage: 100 }]
 
@@ -57,6 +65,7 @@ async function fetchUserCourseHistory(userId: string): Promise<{
 
   const passedSet = new Set<string>()
   const inProgressSet = new Set<string>()
+  const excludedSet = new Set<string>()
 
   for (const row of rows) {
     const courseName = typeof row.name === 'string' ? row.name.trim() : ''
@@ -67,13 +76,18 @@ async function fetchUserCourseHistory(userId: string): Promise<{
     } else if (row.status === 'IN_PROGRESS') {
       inProgressSet.add(courseName)
     }
+
+    const normalized = normalizeCourseTitle(courseName)
+    if (normalized) {
+      excludedSet.add(normalized)
+    }
   }
 
-  const passedTitles = Array.from(passedSet)
-  const inProgressTitles = Array.from(inProgressSet)
-  const excludedTitles = Array.from(new Set([...passedTitles, ...inProgressTitles]))
-
-  return { passedTitles, inProgressTitles, excludedTitles }
+  return {
+    passedTitles: Array.from(passedSet),
+    inProgressTitles: Array.from(inProgressSet),
+    excludedTitles: Array.from(excludedSet),
+  }
 }
 
 // 理由生成エラー時のHTTPステータスとチャットバブル表示用メッセージを生成
@@ -248,19 +262,22 @@ export async function POST(request: Request) {
 
     // 2. pgvector コサイン類似度検索
     // - 選択された学部・学科のみ抽出（空白除去のうえ、結合名・学科単体名の両形式に対応）
-    // - user_courses で PASSED / IN_PROGRESS の科目名と一致する科目を除外
-    // - 同一科目名は academic_year 最新 -> curriculum_year 最新 -> 類似度が高い順で1件に集約
+    // - システム対象外（course_type が "ゼミ"、科目名に "【再】" を含む）を除外
+    // - user_courses で PASSED / IN_PROGRESS の科目名と一致する科目を除外（NFKC・別名配列で完全一致判定）
+    // - 同一科目名（正規化後）は academic_year 最新 -> curriculum_year 最新 -> 類似度が高い順で1件に集約
+    // - AI で適合判定するため候補を広めに取得し、最終返却時に最大 maxRecommendations 件へ絞り込む
     const vectorString = JSON.stringify(embedding)
-    const limit = 5
+    const candidateLimit = 12
+    const maxRecommendations = 5
 
     const sql = `
       WITH normalized_filter AS (
         SELECT
-          regexp_replace(COALESCE($3, ''), '[\s ]+', '', 'g') AS full_val,
-          regexp_replace(COALESCE($4, ''), '[\s ]+', '', 'g') AS short_val
+          regexp_replace(COALESCE($3, ''), '[[:space:]]+', '', 'g') AS full_val,
+          regexp_replace(COALESCE($4, ''), '[[:space:]]+', '', 'g') AS short_val
       ),
       latest_per_title AS (
-        SELECT DISTINCT ON (trim(s.title))
+        SELECT DISTINCT ON (norm.dedupe_key)
           s.id,
           s.course_id,
           s.title,
@@ -281,28 +298,72 @@ export async function POST(request: Request) {
           1 - (s.embedding <=> $1::vector) AS similarity
         FROM public.syllabus_documents s
         CROSS JOIN normalized_filter nf
+        CROSS JOIN LATERAL (
+          SELECT
+            normalize(COALESCE(s.title, ''), NFKC) AS nfkc_title,
+            regexp_replace(normalize(COALESCE(s.course_type, ''), NFKC), '[[:space:]]+', '', 'g') AS norm_course_type
+        ) n
+        CROSS JOIN LATERAL (
+          SELECT
+            lower(regexp_replace(n.nfkc_title, '[[:space:]]+', '', 'g')) AS norm_title,
+            n.nfkc_title ~ '(年度以降|年度より|年度から|年度入学|入学生|旧[:：]|旧科目|旧名|新科目|新名|名称|読み?替|相当|変更|なります)' AS is_renamed_title,
+            lower(
+              regexp_replace(
+                regexp_replace(
+                  n.nfkc_title,
+                  '[[:space:]]*([（(][^）)]*(旧[:：]|旧科目|旧名|新科目|新名|変更|名称|読み?替|相当|年度以降|年度より|年度から|年度入学)[^）)]*[）)]|[（(]?[0-9]{4}年度(以降|より|から|入学).*|※.*)$',
+                  ''
+                ),
+                '[[:space:]]+',
+                '',
+                'g'
+              )
+            ) AS norm_base_title
+        ) nt
+        CROSS JOIN LATERAL (
+          SELECT
+            nt.norm_title AS norm_title,
+            n.norm_course_type AS norm_course_type,
+            COALESCE(NULLIF(nt.norm_base_title, ''), nt.norm_title) AS dedupe_key,
+            ARRAY(
+              SELECT DISTINCT val
+              FROM (
+                SELECT nt.norm_title AS val
+                UNION ALL
+                SELECT nt.norm_base_title AS val
+                UNION ALL
+                SELECT lower(regexp_replace(m[1], '[[:space:]]+', '', 'g')) AS val
+                FROM regexp_matches(n.nfkc_title, '[「『]([^「』]+)[」』]', 'g') AS m
+                WHERE nt.is_renamed_title
+                UNION ALL
+                SELECT lower(regexp_replace(m[2], '[[:space:]]+', '', 'g')) AS val
+                FROM regexp_matches(n.nfkc_title, '[（(][^）)]*[旧新](科目名?|名)?[:：][[:space:]]*([^）)「」『』]+)', 'g') AS m
+                WHERE nt.is_renamed_title
+              ) aliases
+              WHERE val IS NOT NULL AND val <> ''
+            ) AS alias_titles
+        ) norm
         WHERE
           -- 1. 学部・学科フィルタ
           (
             nf.full_val = ''
-            OR regexp_replace(COALESCE(s.department, ''), '[\s ]+', '', 'g') = nf.full_val
+            OR regexp_replace(COALESCE(s.department, ''), '[[:space:]]+', '', 'g') = nf.full_val
             OR (
               nf.short_val <> ''
-              AND regexp_replace(COALESCE(s.department, ''), '[\s ]+', '', 'g') = nf.short_val
+              AND regexp_replace(COALESCE(s.department, ''), '[[:space:]]+', '', 'g') = nf.short_val
             )
             OR (
               nf.full_val NOT LIKE '%学科'
-              AND regexp_replace(COALESCE(s.department, ''), '[\s ]+', '', 'g') LIKE nf.full_val || '%'
+              AND regexp_replace(COALESCE(s.department, ''), '[[:space:]]+', '', 'g') LIKE nf.full_val || '%'
             )
           )
-          -- 2. 履修済み(PASSED)・履修中(IN_PROGRESS)科目名の除外
-          AND NOT (
-            trim(s.title) = ANY(
-              SELECT trim(t) FROM unnest($5::text[]) AS t
-            )
-          )
+          -- 2. システム対象外フィルタ（course_type が "ゼミ"、科目名に "【再】" を含むもの）
+          AND norm.norm_course_type <> 'ゼミ'
+          AND norm.norm_title NOT LIKE '%【再】%'
+          -- 3. 履修済み(PASSED)・履修中(IN_PROGRESS)科目名の除外（NFKC・別名配列で完全一致判定）
+          AND NOT (norm.alias_titles && $5::text[])
         ORDER BY
-          trim(s.title),
+          norm.dedupe_key,
           s.academic_year DESC,
           s.curriculum_year DESC,
           s.embedding <=> $1::vector ASC
@@ -315,7 +376,7 @@ export async function POST(request: Request) {
 
     const { rows } = await pool.query(sql, [
       vectorString,
-      limit,
+      candidateLimit,
       fullDepartment,
       shortDepartment,
       courseHistory.excludedTitles,
@@ -333,11 +394,13 @@ export async function POST(request: Request) {
       })
     }
 
-    // 3. gemini-3.5-flash-lite による推薦理由の一括動的生成
+    // 3. gemini-3.5-flash-lite によるおすすめ可否判定 & 推薦理由の一括動的生成
     const courseSummaries = rows.map((r) => ({
       id: r.course_id || r.id,
       title: r.title,
       department: r.department,
+      courseType: r.course_type || '未設定',
+      academicYear: r.academic_year || '不明',
       prerequisites: r.prerequisites || 'なし',
       summary: r.summary || '概要なし',
     }))
@@ -351,8 +414,23 @@ export async function POST(request: Request) {
 
     const prompt = `
 あなたは大学の履修アドバイザーAIです。
-学生の相談内容、選択中の所属学科、履修履歴、および抽出された科目の概要をもとに、なぜその科目が学生の要望や関心に適しているのか、各科目につき100文字程度で分かりやすく具体的なおすすめ理由を作成してください。
-※候補科目の前提科目（prerequisites）に学生の「合格済み科目」や「履修中科目」が含まれている場合は、その点も踏まえて推薦理由に反映してください。
+学生の相談内容、選択中の所属学科、履修履歴、および候補科目のデータをもとに、各科目を「本当におすすめすべきか」を厳密に判定し、JSON配列で出力してください。
+
+【判定基準（recommend）】
+- true（おすすめする）: 学生の相談内容や目的に直接合致し、前向きに履修を勧められる科目。
+- false（おすすめしない）: 以下のいずれかに当てはまる科目は必ず false にしてください。
+  1. 相談内容のテーマ・言語・目的と直接合致しない科目（例: 英語力を上げたいのに中国語・日本語・別分野の科目）
+  2. 科目名や概要に「休講」等の記載がある、または概要が「なし」等で内容が判断できない科目
+  3. 「編入生」など明確に対象者が限定される可能性がある科目（相談内容で該当する旨が書かれていない場合）
+  4. 理由として「要望に合致しない」「適していない」「優先度は低め」「代替科目を確認してください」といった否定的・消極的な表現になる科目
+- 無理におすすめ件数を埋める必要はありません。適合する科目が1件のみ、あるいは0件であっても正直に false を返してください。
+
+【理由（reason）の書き方】
+- recommend が true の場合: 学生に表示するおすすめ理由を100文字程度で分かりやすく具体的に書いてください。候補科目の前提科目（prerequisites）に学生の「合格済み科目」や「履修中科目」が含まれている場合は、その点も踏まえて反映してください。
+- recommend が false の場合: 除外した理由を1文で簡潔に書いてください（画面には表示されません）。
+
+【出力対象】
+- 対象科目データの全件について、id・recommend（boolean）・reason（string）を出力してください。
 
 【対象学部・学科】
 ${fullDepartment || '指定なし'}
@@ -370,7 +448,7 @@ ${queryText}
 ${JSON.stringify(courseSummaries, null, 2)}
 `
 
-    const reasonsMap: Record<string, string> = {}
+    const decisionMap = new Map<string, { recommend: boolean; reason: string }>()
 
     try {
       const reasonResponse = await ai.models.generateContent({
@@ -384,9 +462,10 @@ ${JSON.stringify(courseSummaries, null, 2)}
               type: Type.OBJECT,
               properties: {
                 id: { type: Type.STRING },
+                recommend: { type: Type.BOOLEAN },
                 reason: { type: Type.STRING },
               },
-              required: ['id', 'reason'],
+              required: ['id', 'recommend', 'reason'],
             },
           },
         },
@@ -397,10 +476,23 @@ ${JSON.stringify(courseSummaries, null, 2)}
         throw new Error('推薦理由のレスポンスが空でした。')
       }
 
-      const parsedArray = JSON.parse(reasonJsonText) as { id: string; reason: string }[]
-      parsedArray.forEach((item) => {
-        reasonsMap[item.id] = item.reason
-      })
+      const parsedArray = JSON.parse(reasonJsonText) as {
+        id: string
+        recommend: boolean
+        reason: string
+      }[]
+
+      if (!Array.isArray(parsedArray)) {
+        throw new Error('推薦理由のレスポンス形式が不正です。')
+      }
+
+      for (const item of parsedArray) {
+        if (typeof item?.id !== 'string') continue
+        decisionMap.set(item.id, {
+          recommend: item.recommend === true,
+          reason: typeof item.reason === 'string' ? item.reason.trim() : '',
+        })
+      }
     } catch (genErr: any) {
       console.error('Failed to generate recommendation reasons:', genErr)
       const { status, message } = parseReasonGenError(genErr)
@@ -419,6 +511,14 @@ ${JSON.stringify(courseSummaries, null, 2)}
         { status },
       )
     }
+
+    // recommend: true のみ採用し、類似度順を維持したまま最大 maxRecommendations 件へ絞り込み
+    const recommendedRows = rows
+      .filter((row) => {
+        const courseId = row.course_id || row.id
+        return decisionMap.get(courseId)?.recommend === true
+      })
+      .slice(0, maxRecommendations)
 
     // 4. 正常完了時のみ利用回数を +1 更新
     const finalUsed = currentUsed + 1
@@ -439,11 +539,12 @@ ${JSON.stringify(courseSummaries, null, 2)}
     }
 
     // 5. UI (Course 型) へのマッピング & 生成した理由の結合
-    const courses = rows.map((row) => {
+    const courses = recommendedRows.map((row) => {
       const courseId = row.course_id || row.id
       const year = parseInt(row.year_level?.replace(/[^0-9]/g, '') || '1', 10)
       const credits = parseInt(row.credits || '2', 10)
       const openingYear = parseInt(row.academic_year || '2026', 10)
+      const reason = decisionMap.get(courseId)?.reason
 
       return {
         id: courseId,
@@ -461,7 +562,7 @@ ${JSON.stringify(courseSummaries, null, 2)}
         textbook: Boolean(row.has_textbook),
         syllabusUrl: row.url,
         reason:
-          reasonsMap[courseId] ||
+          reason ||
           'あなたの相談文のテーマや意図とシラバス内容の関連度が高いため、おすすめ科目として算出されました。',
         similarity: typeof row.similarity === 'number' ? row.similarity : parseFloat(row.similarity),
       }
