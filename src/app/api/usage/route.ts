@@ -86,7 +86,9 @@ export async function GET() {
     })
   } catch (err: unknown) {
     console.error('Failed to fetch usage:', err)
-    const message = err instanceof Error ? err.message : '利用状況の取得に失敗しました。'
-    return NextResponse.json({ error: message }, { status: 500 })
+    return NextResponse.json(
+      { error: '利用状況の取得に失敗しました。時間をおいて再度お試しください。' },
+      { status: 500 },
+    )
   }
 }

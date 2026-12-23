@@ -232,8 +232,9 @@ export async function POST(request: Request) {
 
     const apiKey = process.env.GEMINI_API_KEY || ''
     if (!apiKey) {
+      console.error('GEMINI_API_KEY is not configured.')
       return NextResponse.json(
-        { error: 'GEMINI_API_KEY が環境変数に設定されていません。' },
+        { error: '現在この機能を利用できません。時間をおいて再度お試しください。' },
         { status: 500 },
       )
     }
@@ -569,10 +570,10 @@ ${JSON.stringify(courseSummaries, null, 2)}
     })
 
     return NextResponse.json({ courses, usage })
-  } catch (err: any) {
+   } catch (err: unknown) {
     console.error('Vector Search or Reason Gen Error:', err)
     return NextResponse.json(
-      { error: err.message || '処理に失敗しました。' },
+      { error: '処理に失敗しました。時間をおいて再度お試しください。' },
       { status: 500 },
     )
   }
