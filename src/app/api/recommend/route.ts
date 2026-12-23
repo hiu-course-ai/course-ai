@@ -8,21 +8,77 @@ const pool = new Pool({
   ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
 })
 
-// 日本時間 (Asia/Tokyo) の YYYY-MM-DD 文字列を取得
-function getJstDateString(date: Date): string {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Tokyo',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(date)
-}
-
 // 環境変数から1日の利用上限を取得
 function getDailyRequestLimit(): number {
   const raw = process.env.DAILY_REQUEST_LIMIT ?? process.env.daily_request_limit ?? '10'
   const parsed = parseInt(raw, 10)
   return isNaN(parsed) || parsed <= 0 ? 10 : parsed
+}
+
+// 利用枠を1回分アトミックに予約（上限到達時は null を返す）
+// last_request_date は TIMESTAMP（タイムゾーンなし・UTC保存）前提
+async function reserveUsageSlot(
+  userId: string,
+  dailyLimit: number,
+): Promise<{ used: number; bypassLimit: boolean; jstDate: string } | null> {
+  const { rows } = await pool.query(
+    `
+    UPDATE public.users
+    SET
+      daily_request_count = CASE
+        WHEN last_request_date IS NOT NULL
+             AND ((last_request_date AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Tokyo')::date
+                 = (NOW() AT TIME ZONE 'Asia/Tokyo')::date
+          THEN daily_request_count + 1
+        ELSE 1
+      END,
+      last_request_date = (NOW() AT TIME ZONE 'UTC'),
+      updated_at = NOW()
+    WHERE id = $1
+      AND (
+        bypass_limit = true
+        OR last_request_date IS NULL
+        OR ((last_request_date AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Tokyo')::date
+           < (NOW() AT TIME ZONE 'Asia/Tokyo')::date
+        OR daily_request_count < $2
+      )
+    RETURNING
+      daily_request_count,
+      bypass_limit,
+      to_char(NOW() AT TIME ZONE 'Asia/Tokyo', 'YYYY-MM-DD') AS today_jst
+    `,
+    [userId, dailyLimit],
+  )
+
+  if (rows.length === 0) {
+    return null
+  }
+
+  return {
+    used: Number(rows[0].daily_request_count),
+    bypassLimit: Boolean(rows[0].bypass_limit),
+    jstDate: String(rows[0].today_jst),
+  }
+}
+
+// 失敗・候補0件時に予約した1回分を返金（日跨ぎ時の翌日カウント誤減算を防止）
+async function releaseUsageSlot(userId: string, reservedJstDate: string): Promise<number | null> {
+  const { rows } = await pool.query(
+    `
+    UPDATE public.users
+    SET
+      daily_request_count = GREATEST(daily_request_count - 1, 0),
+      updated_at = NOW()
+    WHERE id = $1
+      AND last_request_date IS NOT NULL
+      AND ((last_request_date AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Tokyo')::date = $2::date
+      AND daily_request_count > 0
+    RETURNING daily_request_count
+    `,
+    [userId, reservedJstDate],
+  )
+
+  return rows.length > 0 ? Number(rows[0].daily_request_count) : null
 }
 
 // 全角・半角・空白・大文字小文字の揺れを吸収する比較用正規化
@@ -139,6 +195,29 @@ function parseReasonGenError(err: any): { status: number; message: string } {
 }
 
 export async function POST(request: Request) {
+  // 二重返金を防ぐため try の外側で予約状態を保持
+  let reservedUserId: string | null = null
+  let reservedJstDate: string | null = null
+  let reservedUsed = 0
+  let bypassLimit = false
+  let dailyLimit = getDailyRequestLimit()
+
+  const refundOnce = async (): Promise<number> => {
+    if (!reservedUserId || !reservedJstDate) {
+      return reservedUsed
+    }
+    const targetUserId = reservedUserId
+    const targetDate = reservedJstDate
+    reservedJstDate = null
+    try {
+      const refunded = await releaseUsageSlot(targetUserId, targetDate)
+      return refunded ?? Math.max(0, reservedUsed - 1)
+    } catch (refundErr) {
+      console.error('Failed to release usage slot:', refundErr)
+      return Math.max(0, reservedUsed - 1)
+    }
+  }
+
   try {
     // 0-1. ログインユーザーの認証チェック
     const supabase = await createClient()
@@ -180,47 +259,44 @@ export async function POST(request: Request) {
         ? rawDepartment.slice(rawFaculty.length).trim()
         : rawDepartment
 
-    // 0-2. ユーザーの利用状況・bypass_limit の取得
-    const dailyLimit = getDailyRequestLimit()
-    let userResult = await pool.query(
-      `SELECT daily_request_count, last_request_date, bypass_limit
-       FROM public.users
-       WHERE id = $1`,
-      [user.id],
-    )
-
-    if (userResult.rows.length === 0) {
-      userResult = await pool.query(
-        `INSERT INTO public.users (id, email, name, daily_request_count, bypass_limit, created_at, updated_at)
-         VALUES ($1, $2, $3, 0, false, NOW(), NOW())
-         ON CONFLICT (id) DO UPDATE SET updated_at = NOW()
-         RETURNING daily_request_count, last_request_date, bypass_limit`,
-        [
-          user.id,
-          user.email ?? null,
-          user.user_metadata?.full_name || user.user_metadata?.name || null,
-        ],
+    const apiKey = process.env.GEMINI_API_KEY || ''
+    if (!apiKey) {
+      console.error('GEMINI_API_KEY is not configured.')
+      return NextResponse.json(
+        { error: '現在この機能を利用できません。時間をおいて再度お試しください。' },
+        { status: 500 },
       )
     }
 
-    const userRow = userResult.rows[0]
-    const bypassLimit = Boolean(userRow.bypass_limit)
-    const now = new Date()
-    const todayJst = getJstDateString(now)
-    const lastRequestJst = userRow.last_request_date
-      ? getJstDateString(new Date(userRow.last_request_date))
-      : null
+    // 0-2. ユーザー行を保証したうえで、利用枠を1回分アトミックに予約
+    dailyLimit = getDailyRequestLimit()
+    await pool.query(
+      `INSERT INTO public.users (id, email, name, daily_request_count, bypass_limit, created_at, updated_at)
+       VALUES ($1, $2, $3, 0, false, NOW(), NOW())
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        user.id,
+        user.email ?? null,
+        user.user_metadata?.full_name || user.user_metadata?.name || null,
+      ],
+    )
 
-    const currentUsed =
-      lastRequestJst === todayJst ? Number(userRow.daily_request_count ?? 0) : 0
+    const reserved = await reserveUsageSlot(user.id, dailyLimit)
+    if (!reserved) {
+      const latestResult = await pool.query(
+        `SELECT daily_request_count FROM public.users WHERE id = $1`,
+        [user.id],
+      )
+      const latestUsed =
+        latestResult.rows.length > 0
+          ? Number(latestResult.rows[0].daily_request_count ?? dailyLimit)
+          : dailyLimit
 
-    // bypass_limit が false かつ上限到達時は Gemini API を呼ばずにブロック
-    if (!bypassLimit && currentUsed >= dailyLimit) {
       return NextResponse.json(
         {
           error: `本日の利用上限（${dailyLimit}回）に達しました。毎日 0:00（日本時間）にリセットされます。`,
           usage: {
-            used: currentUsed,
+            used: latestUsed,
             limit: dailyLimit,
             remaining: 0,
             bypassLimit: false,
@@ -230,14 +306,10 @@ export async function POST(request: Request) {
       )
     }
 
-    const apiKey = process.env.GEMINI_API_KEY || ''
-    if (!apiKey) {
-      console.error('GEMINI_API_KEY is not configured.')
-      return NextResponse.json(
-        { error: '現在この機能を利用できません。時間をおいて再度お試しください。' },
-        { status: 500 },
-      )
-    }
+    reservedUserId = user.id
+    reservedJstDate = reserved.jstDate
+    reservedUsed = reserved.used
+    bypassLimit = reserved.bypassLimit
 
     const ai = new GoogleGenAI({ apiKey })
 
@@ -384,6 +456,7 @@ export async function POST(request: Request) {
     ])
 
     if (rows.length === 0) {
+      const currentUsed = await refundOnce()
       return NextResponse.json({
         courses: [],
         usage: {
@@ -494,11 +567,12 @@ ${JSON.stringify(courseSummaries, null, 2)}
           reason: typeof item.reason === 'string' ? item.reason.trim() : '',
         })
       }
-    } catch (genErr: any) {
+    } catch (genErr: unknown) {
       console.error('Failed to generate recommendation reasons:', genErr)
       const { status, message } = parseReasonGenError(genErr)
+      const currentUsed = await refundOnce()
 
-      // エラー時は科目一覧を返さず、エラーステータス・メッセージ・未消費のusageのみ返却
+      // エラー時は科目一覧を返さず、エラーステータス・メッセージ・返金後のusageのみ返却
       return NextResponse.json(
         {
           error: message,
@@ -521,21 +595,11 @@ ${JSON.stringify(courseSummaries, null, 2)}
       })
       .slice(0, maxRecommendations)
 
-    // 4. 正常完了時のみ利用回数を +1 更新
-    const finalUsed = currentUsed + 1
-    await pool.query(
-      `UPDATE public.users
-       SET daily_request_count = $1,
-           last_request_date = $2,
-           updated_at = NOW()
-       WHERE id = $3`,
-      [finalUsed, now.toISOString(), user.id],
-    )
-
+    // 4. 利用回数は予約時点で +1 済みのため、確定値の usage を組み立てるのみ
     const usage = {
-      used: finalUsed,
+      used: reservedUsed,
       limit: dailyLimit,
-      remaining: bypassLimit ? null : Math.max(0, dailyLimit - finalUsed),
+      remaining: bypassLimit ? null : Math.max(0, dailyLimit - reservedUsed),
       bypassLimit,
     }
 
@@ -569,8 +633,11 @@ ${JSON.stringify(courseSummaries, null, 2)}
       }
     })
 
+    // レスポンス確定後は返金対象から外す
+    reservedJstDate = null
     return NextResponse.json({ courses, usage })
-   } catch (err: unknown) {
+  } catch (err: unknown) {
+    await refundOnce()
     console.error('Vector Search or Reason Gen Error:', err)
     return NextResponse.json(
       { error: '処理に失敗しました。時間をおいて再度お試しください。' },
