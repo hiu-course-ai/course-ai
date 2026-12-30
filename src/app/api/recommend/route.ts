@@ -3,6 +3,9 @@ import { Pool } from 'pg'
 import { GoogleGenAI, Type } from '@google/genai'
 import { createClient } from '@/utils/supabase/server'
 
+const MAX_QUERY_TEXT_LENGTH = 1000
+const MAX_DEPARTMENT_LENGTH = 100
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
@@ -233,11 +236,57 @@ export async function POST(request: Request) {
       )
     }
 
-    const { queryText, faculty, department } = await request.json()
+    // 入力 JSON のパース・型・上限バリデーション（利用枠予約前に検証）
+    let body: unknown
+    try {
+      body = await request.json()
+    } catch {
+      return NextResponse.json(
+        { error: 'リクエストボディの形式が不正です。' },
+        { status: 400 },
+      )
+    }
 
-    if (!queryText || typeof queryText !== 'string') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return NextResponse.json(
+        { error: 'リクエストボディの形式が不正です。' },
+        { status: 400 },
+      )
+    }
+
+    const { queryText, faculty, department } = body as Record<string, unknown>
+
+    if (typeof queryText !== 'string') {
       return NextResponse.json(
         { error: '検索テキスト (queryText) が指定されていません。' },
+        { status: 400 },
+      )
+    }
+
+    const normalizedQueryText = queryText.trim()
+    if (normalizedQueryText.length === 0) {
+      return NextResponse.json(
+        { error: '検索テキスト (queryText) を入力してください。' },
+        { status: 400 },
+      )
+    }
+
+    if (normalizedQueryText.length > MAX_QUERY_TEXT_LENGTH) {
+      return NextResponse.json(
+        { error: `検索テキストは${MAX_QUERY_TEXT_LENGTH}文字以内で入力してください。` },
+        { status: 400 },
+      )
+    }
+
+    if (faculty !== undefined && faculty !== null && typeof faculty !== 'string') {
+      return NextResponse.json(
+        { error: '学部 (faculty) の形式が不正です。' },
+        { status: 400 },
+      )
+    }
+    if (department !== undefined && department !== null && typeof department !== 'string') {
+      return NextResponse.json(
+        { error: '学科 (department) の形式が不正です。' },
         { status: 400 },
       )
     }
@@ -245,6 +294,13 @@ export async function POST(request: Request) {
     // 選択された学部・学科文字列の正規化
     const rawFaculty = typeof faculty === 'string' ? faculty.trim() : ''
     const rawDepartment = typeof department === 'string' ? department.trim() : ''
+
+    if (rawFaculty.length > MAX_DEPARTMENT_LENGTH || rawDepartment.length > MAX_DEPARTMENT_LENGTH) {
+      return NextResponse.json(
+        { error: `学部・学科は${MAX_DEPARTMENT_LENGTH}文字以内で指定してください。` },
+        { status: 400 },
+      )
+    }
 
     // 結合済み学科名（例: "経営情報学部システム情報学科" または学部のみ選択時は "経営情報学部"）
     const fullDepartment = rawDepartment
@@ -317,7 +373,7 @@ export async function POST(request: Request) {
     const [embedResponse, courseHistory] = await Promise.all([
       ai.models.embedContent({
         model: 'models/gemini-embedding-001',
-        contents: queryText,
+        contents: normalizedQueryText,
         config: {
           outputDimensionality: 768,
         },
@@ -516,7 +572,7 @@ ${passedText}
 ${inProgressText}
 
 【学生の相談内容】
-${queryText}
+${normalizedQueryText}
 
 【対象科目データ】
 ${JSON.stringify(courseSummaries, null, 2)}

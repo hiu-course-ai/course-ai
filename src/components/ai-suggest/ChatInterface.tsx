@@ -54,6 +54,9 @@ type UsageInfo = {
   bypassLimit: boolean
 }
 
+// 検索テキストの最大文字数（/api/recommend の上限値と合わせたヒント表示用）
+const MAX_QUERY_TEXT_LENGTH = 1000
+
 // 授業情報カード
 function CourseCard({
   course,
@@ -256,6 +259,9 @@ export function ChatInterface() {
     !usage.bypassLimit &&
     usage.remaining !== null &&
     usage.remaining <= 0
+
+  // trim後の文字数（フロントでの入力制限は行わずヒント表示のみに使用）
+  const trimmedLength = input.trim().length
 
   const departments: Record<string, string[]> = {
     経営情報学部: ['先端経営学科', 'システム情報学科'],
@@ -566,9 +572,18 @@ export function ChatInterface() {
           </button>
         </form>
 
-        <p className="mx-auto mt-2 max-w-3xl text-xs text-gray-400">
-          Enterで送信・Shift + Enterで改行
-        </p>
+        <div className="mx-auto mt-2 flex max-w-3xl flex-wrap items-center justify-between gap-2 text-xs text-gray-400">
+          <p>Enterで送信・Shift + Enterで改行</p>
+          <p
+            className={
+              trimmedLength > MAX_QUERY_TEXT_LENGTH
+                ? 'font-medium text-red-500'
+                : 'text-gray-400'
+            }
+          >
+            {trimmedLength.toLocaleString()} / 最大 {MAX_QUERY_TEXT_LENGTH.toLocaleString()} 文字
+          </p>
+        </div>
       </footer>
 
       {/* おすすめ理由のポップアップ */}

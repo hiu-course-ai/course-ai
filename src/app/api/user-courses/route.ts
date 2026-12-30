@@ -8,6 +8,11 @@ export const dynamic = 'force-dynamic'
 const VALID_STATUSES = ['PASSED', 'FAILED', 'IN_PROGRESS'] as const
 type CourseStatus = (typeof VALID_STATUSES)[number]
 
+const MAX_COURSES_PER_REQUEST = 200
+const MAX_COURSE_NAME_LENGTH = 200
+const MAX_GRADE_LENGTH = 50
+const MAX_CREDITS = 30
+
 interface CourseInput {
   name?: unknown
   credits?: unknown
@@ -27,6 +32,13 @@ function isValidStatus(value: unknown): value is CourseStatus {
     typeof value === 'string' &&
     (VALID_STATUSES as readonly string[]).includes(value)
   )
+}
+
+// 数値または非空の数値文字列のみ数値化（boolean / null / "" / 配列の暗黙変換を防止）
+function parseCredits(value: unknown): number {
+  if (typeof value === 'number') return value
+  if (typeof value === 'string' && value.trim() !== '') return Number(value)
+  return Number.NaN
 }
 
 function isPgErrorWithCode(err: unknown, code: string): boolean {
@@ -105,10 +117,14 @@ export async function POST(request: Request) {
     )
   }
 
-  const rawCourses =
-    typeof body === 'object' && body !== null && 'courses' in body
-      ? (body as { courses?: unknown }).courses
-      : undefined
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return NextResponse.json(
+      { error: 'リクエストボディの形式が不正です。' },
+      { status: 400 }
+    )
+  }
+
+  const rawCourses = (body as { courses?: unknown }).courses
 
   if (!Array.isArray(rawCourses) || rawCourses.length === 0) {
     return NextResponse.json(
@@ -117,15 +133,30 @@ export async function POST(request: Request) {
     )
   }
 
+  if (rawCourses.length > MAX_COURSES_PER_REQUEST) {
+    return NextResponse.json(
+      { error: `一度に保存できる科目は ${MAX_COURSES_PER_REQUEST} 件までです。` },
+      { status: 400 }
+    )
+  }
+
   // 同一リクエスト内の重複科目名は後勝ちで集約
   const courseMap = new Map<string, NormalizedCourse>()
 
   for (let i = 0; i < rawCourses.length; i++) {
-    const item = rawCourses[i] as CourseInput
-    const name = typeof item?.name === 'string' ? item.name.trim() : ''
-    const credits = Number(item?.credits)
-    const grade = typeof item?.grade === 'string' ? item.grade.trim() : ''
-    const status = item?.status
+    const rawItem = rawCourses[i]
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      return NextResponse.json(
+        { error: `${i + 1} 件目の科目データの形式が不正です。` },
+        { status: 400 }
+      )
+    }
+
+    const item = rawItem as CourseInput
+    const name = typeof item.name === 'string' ? item.name.trim() : ''
+    const credits = parseCredits(item.credits)
+    const grade = typeof item.grade === 'string' ? item.grade.trim() : ''
+    const status = item.status
 
     if (!name) {
       return NextResponse.json(
@@ -133,9 +164,15 @@ export async function POST(request: Request) {
         { status: 400 }
       )
     }
-    if (!Number.isFinite(credits) || credits <= 0) {
+    if (name.length > MAX_COURSE_NAME_LENGTH) {
       return NextResponse.json(
-        { error: `「${name}」の単位数は 0 より大きい数値にしてください。` },
+        { error: `${i + 1} 件目の科目名は ${MAX_COURSE_NAME_LENGTH} 文字以内で入力してください。` },
+        { status: 400 }
+      )
+    }
+    if (!Number.isFinite(credits) || credits < 0 || credits > MAX_CREDITS) {
+      return NextResponse.json(
+        { error: `「${name}」の単位数は 0 以上 ${MAX_CREDITS} 以下の数値にしてください。` },
         { status: 400 }
       )
     }
@@ -148,6 +185,12 @@ export async function POST(request: Request) {
     if (!grade) {
       return NextResponse.json(
         { error: `「${name}」の成績が空です。` },
+        { status: 400 }
+      )
+    }
+    if (grade.length > MAX_GRADE_LENGTH) {
+      return NextResponse.json(
+        { error: `「${name}」の成績は ${MAX_GRADE_LENGTH} 文字以内で入力してください。` },
         { status: 400 }
       )
     }

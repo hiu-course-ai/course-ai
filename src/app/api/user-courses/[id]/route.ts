@@ -7,11 +7,39 @@ export const dynamic = 'force-dynamic'
 const VALID_STATUSES = ['PASSED', 'FAILED', 'IN_PROGRESS'] as const
 type CourseStatus = (typeof VALID_STATUSES)[number]
 
+const MAX_COURSE_ID_LENGTH = 128
+const MAX_COURSE_NAME_LENGTH = 200
+const MAX_GRADE_LENGTH = 50
+const MAX_CREDITS = 30
+
 function isValidStatus(value: unknown): value is CourseStatus {
   return (
     typeof value === 'string' &&
     (VALID_STATUSES as readonly string[]).includes(value)
   )
+}
+
+function validateCourseId(
+  rawId: unknown
+): { ok: true; id: string } | { ok: false; error: string } {
+  if (typeof rawId !== 'string') {
+    return { ok: false, error: '科目IDが指定されていません。' }
+  }
+  const id = rawId.trim()
+  if (!id) {
+    return { ok: false, error: '科目IDが指定されていません。' }
+  }
+  if (id.length > MAX_COURSE_ID_LENGTH) {
+    return { ok: false, error: '科目IDの形式が不正です。' }
+  }
+  return { ok: true, id }
+}
+
+// 数値または非空の数値文字列のみ数値化（boolean / null / "" / 配列の暗黙変換を防止）
+function parseCredits(value: unknown): number {
+  if (typeof value === 'number') return value
+  if (typeof value === 'string' && value.trim() !== '') return Number(value)
+  return Number.NaN
 }
 
 function isPgErrorWithCode(err: unknown, code: string): boolean {
@@ -41,10 +69,11 @@ export async function PUT(
       )
     }
 
-    const { id } = await context.params
-    if (!id) {
+    const { id: rawId } = await context.params
+    const idValidation = validateCourseId(rawId)
+    if (!idValidation.ok) {
       return NextResponse.json(
-        { error: '科目IDが指定されていません。' },
+        { error: idValidation.error },
         { status: 400 }
       )
     }
@@ -59,7 +88,14 @@ export async function PUT(
       )
     }
 
-    const input = (body ?? {}) as {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return NextResponse.json(
+        { error: 'リクエストボディの形式が不正です。' },
+        { status: 400 }
+      )
+    }
+
+    const input = body as {
       name?: unknown
       credits?: unknown
       grade?: unknown
@@ -67,7 +103,7 @@ export async function PUT(
     }
 
     const name = typeof input.name === 'string' ? input.name.trim() : ''
-    const credits = Number(input.credits)
+    const credits = parseCredits(input.credits)
     const grade = typeof input.grade === 'string' ? input.grade.trim() : ''
     const status = input.status
 
@@ -77,15 +113,27 @@ export async function PUT(
         { status: 400 }
       )
     }
-    if (!Number.isFinite(credits) || credits <= 0) {
+    if (name.length > MAX_COURSE_NAME_LENGTH) {
       return NextResponse.json(
-        { error: '単位数は 0 より大きい数値で入力してください。' },
+        { error: `科目名は ${MAX_COURSE_NAME_LENGTH} 文字以内で入力してください。` },
+        { status: 400 }
+      )
+    }
+    if (!Number.isFinite(credits) || credits < 0 || credits > MAX_CREDITS) {
+      return NextResponse.json(
+        { error: `単位数は 0 以上 ${MAX_CREDITS} 以下の数値で入力してください。` },
         { status: 400 }
       )
     }
     if (!grade) {
       return NextResponse.json(
         { error: '成績は必須です。' },
+        { status: 400 }
+      )
+    }
+    if (grade.length > MAX_GRADE_LENGTH) {
+      return NextResponse.json(
+        { error: `成績は ${MAX_GRADE_LENGTH} 文字以内で入力してください。` },
         { status: 400 }
       )
     }
@@ -116,7 +164,7 @@ export async function PUT(
         created_at AS "createdAt",
         updated_at AS "updatedAt"
       `,
-      [name, credits, grade, status, id, user.id]
+      [name, credits, grade, status, idValidation.id, user.id]
     )
 
     if (rows.length === 0) {
@@ -162,10 +210,11 @@ export async function DELETE(
       )
     }
 
-    const { id } = await context.params
-    if (!id) {
+    const { id: rawId } = await context.params
+    const idValidation = validateCourseId(rawId)
+    if (!idValidation.ok) {
       return NextResponse.json(
-        { error: '科目IDが指定されていません。' },
+        { error: idValidation.error },
         { status: 400 }
       )
     }
@@ -176,7 +225,7 @@ export async function DELETE(
       WHERE id = $1 AND user_id = $2
       RETURNING id
       `,
-      [id, user.id]
+      [idValidation.id, user.id]
     )
 
     if (rows.length === 0) {
