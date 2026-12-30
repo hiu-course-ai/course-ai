@@ -54,6 +54,25 @@ type UsageInfo = {
   bypassLimit: boolean
 }
 
+// 検索テキストの最大文字数（/api/recommend の上限値と合わせたヒント表示用）
+const MAX_QUERY_TEXT_LENGTH = 1000
+
+function sanitizeExternalUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== 'string') return ''
+  const trimmed = rawUrl.trim()
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return ''
+
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return ''
+    }
+    return parsed.toString()
+  } catch {
+    return ''
+  }
+}
+
 // 授業情報カード
 function CourseCard({
   course,
@@ -66,6 +85,7 @@ function CourseCard({
     (sum, item) => sum + item.percentage,
     0,
   )
+  const safeSyllabusUrl = sanitizeExternalUrl(course.syllabusUrl)
 
   return (
     <div className="mt-4 overflow-hidden rounded-xl border border-gray-200 bg-white text-gray-800 shadow-sm">
@@ -177,17 +197,17 @@ function CourseCard({
             おすすめの理由を見る
           </button>
 
-          {course.syllabusUrl && (
-            <a
-              href={course.syllabusUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 rounded-lg border border-gray-200 px-3 py-2 text-sm font-medium transition hover:bg-gray-50"
-            >
-              シラバスを見る
-              <ExternalLink size={14} />
-            </a>
-          )}
+          {safeSyllabusUrl && (
+          <a
+            href={safeSyllabusUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 rounded-lg border border-gray-200 px-3 py-2 text-sm font-medium transition hover:bg-gray-50"
+          >
+            シラバスを見る
+            <ExternalLink size={14} />
+          </a>
+        )}
         </div>
       </div>
     </div>
@@ -256,6 +276,9 @@ export function ChatInterface() {
     !usage.bypassLimit &&
     usage.remaining !== null &&
     usage.remaining <= 0
+
+  // trim後の文字数（フロントでの入力制限は行わずヒント表示のみに使用）
+  const trimmedLength = input.trim().length
 
   const departments: Record<string, string[]> = {
     経営情報学部: ['先端経営学科', 'システム情報学科'],
@@ -566,9 +589,18 @@ export function ChatInterface() {
           </button>
         </form>
 
-        <p className="mx-auto mt-2 max-w-3xl text-xs text-gray-400">
-          Enterで送信・Shift + Enterで改行
-        </p>
+        <div className="mx-auto mt-2 flex max-w-3xl flex-wrap items-center justify-between gap-2 text-xs text-gray-400">
+          <p>Enterで送信・Shift + Enterで改行</p>
+          <p
+            className={
+              trimmedLength > MAX_QUERY_TEXT_LENGTH
+                ? 'font-medium text-red-500'
+                : 'text-gray-400'
+            }
+          >
+            {trimmedLength.toLocaleString()} / 最大 {MAX_QUERY_TEXT_LENGTH.toLocaleString()} 文字
+          </p>
+        </div>
       </footer>
 
       {/* おすすめ理由のポップアップ */}
