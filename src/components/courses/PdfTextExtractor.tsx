@@ -419,9 +419,9 @@ export function PdfTextExtractor() {
       return
     }
 
-    if (selectedFile.size > 10 * 1024 * 1024) {
+    if (selectedFile.size > 4 * 1024 * 1024) {
       setFile(null)
-      setError('ファイルサイズは10MB以下にしてください。')
+      setError('ファイルサイズは4MB以下にしてください。')
       event.target.value = ''
       return
     }
@@ -863,7 +863,7 @@ export function PdfTextExtractor() {
           </span>
 
           <span className="mt-2 text-xs text-muted-foreground">
-            PDF形式・10MB以下（再読み込みで既存科目の更新・新規科目の追加が可能）
+            PDF形式・4MB以下（再読み込みで既存科目の更新・新規科目の追加が可能）
           </span>
 
           <input
