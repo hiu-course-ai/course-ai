@@ -15,6 +15,23 @@ function safeJsonForPrompt(value: unknown): string {
     .replace(/>/g, '\\u003e')
 }
 
+// シラバスURLは http / https スキームのみ許可
+function sanitizeExternalUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== 'string') return ''
+  const trimmed = rawUrl.trim()
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return ''
+
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return ''
+    }
+    return parsed.toString()
+  } catch {
+    return ''
+  }
+}
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
@@ -688,7 +705,7 @@ export async function POST(request: Request) {
         semester: row.semester || '前期',
         evaluation: parseEvaluation(row.evaluation),
         textbook: Boolean(row.has_textbook),
-        syllabusUrl: row.url,
+        syllabusUrl: sanitizeExternalUrl(row.url),
         reason:
           reason ||
           'あなたの相談文のテーマや意図とシラバス内容の関連度が高いため、おすすめ科目として算出されました。',
